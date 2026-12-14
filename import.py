@@ -20,7 +20,9 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime, parsedate_to_datetime
 
-DB_PATH = "database.sqlite"
+DB_DIR = "databases"
+DB_PREFIX = "database_part_"
+MAX_ARTICLES_PER_SHARD = int(os.environ.get("MAX_ARTICLES_PER_SHARD", "3000"))
 RSS_FILE = "rss_list.txt"
 KEYWORDS_FILE = "keywords.txt"
 OUTPUT_DIR = "."
@@ -116,13 +118,64 @@ ADSTERRA_CODE = """
 """
 
 
-def init_db():
-    db_dir = os.path.dirname(DB_PATH)
-    if db_dir:
-        os.makedirs(db_dir, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=30)
+def list_db_shards() -> list[str]:
+    if not os.path.isdir(DB_DIR):
+        return []
+    shards = []
+    for fname in os.listdir(DB_DIR):
+        if fname.startswith(DB_PREFIX) and fname.endswith(".sqlite"):
+            shards.append(os.path.join(DB_DIR, fname))
+    def shard_num(p):
+        m = re.search(r"(\d+)\.sqlite$", p)
+        return int(m.group(1)) if m else 0
+    return sorted(shards, key=shard_num)
+
+
+def get_shard_path(shard_index: int) -> str:
+    os.makedirs(DB_DIR, exist_ok=True)
+    return os.path.join(DB_DIR, f"{DB_PREFIX}{shard_index}.sqlite")
+
+
+def migrate_legacy_single_db():
+    """Jika masih ada database.sqlite lama di root, pecah otomatis ke databases/database_part_N.sqlite."""
+    legacy_path = "database.sqlite"
+    if not os.path.exists(legacy_path):
+        return
+    os.makedirs(DB_DIR, exist_ok=True)
+    if list_db_shards():
+        return
+    try:
+        src_conn = sqlite3.connect(legacy_path, timeout=30)
+        src_cur = src_conn.cursor()
+        src_cur.execute("SELECT link, judul, konten, gambar, tanggal_publish, tanggal_update FROM artikel ORDER BY id ASC")
+        rows = src_cur.fetchall()
+        src_conn.close()
+
+        for shard_idx, start in enumerate(range(0, len(rows), MAX_ARTICLES_PER_SHARD), start=1):
+            chunk = rows[start : start + MAX_ARTICLES_PER_SHARD]
+            spath = get_shard_path(shard_idx)
+            init_single_shard(spath)
+            dst_conn = sqlite3.connect(spath, timeout=30)
+            dst_cur = dst_conn.cursor()
+            dst_cur.executemany(
+                "INSERT OR IGNORE INTO artikel (link, judul, konten, gambar, tanggal_publish, tanggal_update) VALUES (?, ?, ?, ?, ?, ?)",
+                chunk,
+            )
+            dst_conn.commit()
+            dst_conn.close()
+        os.remove(legacy_path)
+        for ext in ("-wal", "-shm"):
+            if os.path.exists(legacy_path + ext):
+                os.remove(legacy_path + ext)
+    except Exception as e:
+        print(f"[!] Gagal migrasi database.sqlite lama: {e}")
+
+
+def init_single_shard(shard_path: str):
+    os.makedirs(os.path.dirname(shard_path) or ".", exist_ok=True)
+    conn = sqlite3.connect(shard_path, timeout=30)
     cursor = conn.cursor()
-    cursor.execute("PRAGMA journal_mode=WAL;")
+    cursor.execute("PRAGMA journal_mode=DELETE;")
     cursor.execute("PRAGMA synchronous=NORMAL;")
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS artikel (
@@ -137,6 +190,58 @@ def init_db():
     """)
     conn.commit()
     conn.close()
+
+
+def get_active_write_shard() -> str:
+    """Mengembalikan file shard aktif yang jumlah barisnya < MAX_ARTICLES_PER_SHARD dan ukuran < 75 MB."""
+    shards = list_db_shards()
+    if not shards:
+        p = get_shard_path(1)
+        init_single_shard(p)
+        return p
+
+    latest = shards[-1]
+    init_single_shard(latest)
+    size_mb = os.path.getsize(latest) / (1024 * 1024) if os.path.exists(latest) else 0
+    conn = sqlite3.connect(latest, timeout=30)
+    cur = conn.cursor()
+    cur.execute("SELECT COUNT(*) FROM artikel")
+    count = cur.fetchone()[0]
+    conn.close()
+
+    if count >= MAX_ARTICLES_PER_SHARD or size_mb >= 75.0:
+        m = re.search(r"(\d+)\.sqlite$", latest)
+        next_idx = (int(m.group(1)) + 1) if m else (len(shards) + 1)
+        next_path = get_shard_path(next_idx)
+        init_single_shard(next_path)
+        return next_path
+    return latest
+
+
+def fetch_all_articles_across_shards() -> list[tuple]:
+    """Menggabungkan seluruh artikel dari semua pecahan database dengan ID global yang unik & urut terbaru."""
+    shards = list_db_shards()
+    combined = []
+    global_id = 1
+    for spath in shards:
+        try:
+            conn = sqlite3.connect(spath, timeout=30)
+            cur = conn.cursor()
+            cur.execute("SELECT judul, konten, gambar, tanggal_publish, tanggal_update, link FROM artikel ORDER BY id ASC")
+            for r in cur.fetchall():
+                combined.append((global_id, r[0], r[1], r[2], r[3], r[4], r[5]))
+                global_id += 1
+            conn.close()
+        except Exception:
+            continue
+    combined.reverse()
+    return combined
+
+
+def init_db():
+    os.makedirs(DB_DIR, exist_ok=True)
+    migrate_legacy_single_db()
+    get_active_write_shard()
 
 
 def fetch_feed_safely(feed_url, timeout=12):
@@ -272,18 +377,18 @@ def load_keywords(file_path=KEYWORDS_FILE):
     return (keywords, (pattern, kw_map)), len(keywords)
 
 
-def load_existing_links_set(db_path=DB_PATH):
-    if not os.path.exists(db_path):
-        return set()
-    try:
-        conn = sqlite3.connect(db_path, timeout=30)
-        cur = conn.cursor()
-        cur.execute("SELECT link FROM artikel WHERE link IS NOT NULL")
-        links = {row[0] for row in cur.fetchall() if row[0]}
-        conn.close()
-        return links
-    except Exception:
-        return set()
+def load_existing_links_set():
+    links = set()
+    for spath in list_db_shards():
+        try:
+            conn = sqlite3.connect(spath, timeout=30)
+            cur = conn.cursor()
+            cur.execute("SELECT link FROM artikel WHERE link IS NOT NULL")
+            links.update(row[0] for row in cur.fetchall() if row[0])
+            conn.close()
+        except Exception:
+            continue
+    return links
 
 
 def create_slug(title, artikel_id):
@@ -308,6 +413,66 @@ def detect_category(title):
         if any(re.search(r'\b' + re.escape(kw) + r'\b', title_lower) for kw in keywords):
             return category
     return "General"
+
+
+def fetch_wikimedia_image_for_keyword(keyword: str) -> str:
+    """Mencari foto nyata bebas pakai dari Wikimedia Commons API berdasarkan keyword."""
+    clean_words = [
+        w for w in re.findall(r"[a-zA-Z0-9]+", keyword.lower())
+        if len(w) > 2 and w not in {"pdf", "free", "download", "youtube", "2023", "2024", "2025", "2026"}
+    ]
+    if not clean_words:
+        return ""
+    search_query = " ".join(clean_words[:4])
+    api_url = (
+        "https://commons.wikimedia.org/w/api.php?"
+        + urllib.parse.urlencode({
+            "action": "query",
+            "format": "json",
+            "generator": "search",
+            "gsrsearch": f"filetype:bitmap {search_query}",
+            "gsrnamespace": "6",
+            "gsrlimit": "5",
+            "prop": "imageinfo",
+            "iiprop": "url",
+            "iiurlwidth": "800",
+        })
+    )
+    try:
+        resp = requests.get(api_url, headers=HEADERS, timeout=8)
+        if resp.status_code != 200:
+            return ""
+        data = resp.json()
+        pages = (data.get("query") or {}).get("pages") or {}
+        for page in pages.values():
+            infos = page.get("imageinfo") or []
+            if infos:
+                thumb = infos[0].get("thumburl") or infos[0].get("url") or ""
+                if thumb and re.search(r"\.(?:jpg|jpeg|png|webp)(?:\?|$)", thumb, flags=re.IGNORECASE):
+                    return thumb
+    except Exception:
+        return ""
+    return ""
+
+
+def fetch_og_image_from_url(article_url: str) -> str:
+    """Mengambil og:image / twitter:image dari halaman sumber berita bila bisa diakses."""
+    if not article_url or "news.google.com" in article_url or "google.com/search" in article_url:
+        return ""
+    try:
+        resp = requests.get(article_url, headers=HEADERS, timeout=7, allow_redirects=True)
+        if resp.status_code != 200 or not resp.text:
+            return ""
+        soup = BeautifulSoup(resp.text[:80000], "html.parser")
+        for attr_key, attr_val in [("property", "og:image"), ("name", "twitter:image"), ("property", "twitter:image")]:
+            tag = soup.find("meta", attrs={attr_key: attr_val})
+            if tag and tag.get("content"):
+                img = urljoin(resp.url, tag["content"].strip())
+                if img.startswith("http") and "google.com" not in img and "gstatic.com" not in img:
+                    return img
+    except Exception:
+        return ""
+    return ""
 
 
 def build_visual_card_data_uri(title: str, category: str) -> str:
@@ -340,7 +505,8 @@ def build_visual_card_data_uri(title: str, category: str) -> str:
     return "data:image/svg+xml;charset=UTF-8," + urllib.parse.quote(svg)
 
 
-def extract_image_from_sources(sources: list[dict], fallback_title: str, category: str) -> str:
+def extract_image_from_sources(sources: list[dict], fallback_title: str, category: str, keyword: str = "") -> str:
+    # 1. Cek URL gambar langsung di summary RSS
     for src in sources:
         raw_sum = src.get("summary", "") or ""
         match = re.search(r"https?://[^\s\x22\x27<>]+\.(?:jpg|jpeg|png|webp)", raw_sum, flags=re.IGNORECASE)
@@ -348,6 +514,19 @@ def extract_image_from_sources(sources: list[dict], fallback_title: str, categor
             candidate = match.group(0)
             if "google.com" not in candidate and "gstatic.com" not in candidate:
                 return candidate
+
+    # 2. Coba ambil og:image dari link sumber berita pertama
+    for src in sources[:2]:
+        og_img = fetch_og_image_from_url(src.get("link", ""))
+        if og_img:
+            return og_img
+
+    # 3. Cari foto relevan dari Wikimedia Commons berdasarkan keyword
+    wiki_img = fetch_wikimedia_image_for_keyword(keyword or fallback_title)
+    if wiki_img:
+        return wiki_img
+
+    # 4. Fallback terakhir: banner SVG agar tidak pernah broken image
     return build_visual_card_data_uri(fallback_title, category)
 
 
@@ -490,11 +669,12 @@ def process_single_keyword(keyword: str, shared_links: set, shared_titles: list)
 
     now_iso = datetime.now().isoformat()
     category = detect_category(f"{kw} {judul}")
-    image_url = extract_image_from_sources(sources, judul, category)
+    fallback_svg = build_visual_card_data_uri(judul, category)
+    image_url = extract_image_from_sources(sources, judul, category, kw)
 
     konten_lengkap = f"""
     <div style="text-align:center; margin-bottom:20px;">
-        <img src="{html.escape(image_url, quote=True)}" alt="{html.escape(judul)}" width="800" height="420" style="max-width:100%; height:auto; border-radius:10px;" loading="lazy">
+        <img src="{html.escape(image_url, quote=True)}" onerror="this.onerror=null;this.src='{html.escape(fallback_svg, quote=True)}';" alt="{html.escape(judul)}" width="800" height="420" style="max-width:100%; max-height:420px; object-fit:cover; border-radius:10px;" loading="lazy">
     </div>
     {ADSTERRA_CODE}
     <div class="article-body" style="line-height: 1.8;">
@@ -509,7 +689,8 @@ def process_single_keyword(keyword: str, shared_links: set, shared_titles: list)
     """
 
     with DB_LOCK:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
+        target_shard = get_active_write_shard()
+        conn = sqlite3.connect(target_shard, timeout=30)
         cursor = conn.cursor()
         try:
             cursor.execute(
@@ -529,13 +710,7 @@ def process_single_keyword(keyword: str, shared_links: set, shared_titles: list)
 
 
 def export_paginated_files():
-    if not os.path.exists(DB_PATH):
-        return 0, [], []
-    conn = sqlite3.connect(DB_PATH, timeout=30)
-    cursor = conn.cursor()
-    cursor.execute("SELECT id, judul, konten, gambar, tanggal_publish, tanggal_update, link FROM artikel ORDER BY id DESC")
-    rows = cursor.fetchall()
-    conn.close()
+    rows = fetch_all_articles_across_shards()
     if not rows:
         return 0, [], []
 
@@ -573,7 +748,13 @@ def export_paginated_files():
         cards = []
         for aid, judul, _, gambar, tgl_pub, _, _ in chunk:
             rel = get_article_rel_url(judul, aid)
-            cards.append(f'<div style="border:1px solid #e2e8f0;padding:14px;border-radius:8px;margin-bottom:12px;"><a href="{rel}" style="font-weight:bold;text-decoration:none;color:#2563eb;">#{aid}. {html.escape(judul)}</a></div>')
+            thumb = html.escape(gambar or DEFAULT_PLACEHOLDER_IMG, quote=True)
+            cards.append(
+                f'<div style="display:flex;gap:14px;align-items:center;border:1px solid #e2e8f0;padding:12px;border-radius:8px;margin-bottom:12px;">'
+                f'<img src="{thumb}" alt="{html.escape(judul)}" width="140" height="80" style="width:140px;height:80px;object-fit:cover;border-radius:6px;flex-shrink:0;" loading="lazy">'
+                f'<a href="{rel}" style="font-weight:bold;text-decoration:none;color:#2563eb;line-height:1.4;">#{aid}. {html.escape(judul)}</a>'
+                f'</div>'
+            )
         idx_html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -676,12 +857,9 @@ def generate_articles_from_keywords():
         print("[!] keywords.txt kosong.")
         return
 
-    shared_links = load_existing_links_set(DB_PATH)
-    conn = sqlite3.connect(DB_PATH, timeout=30)
-    cur = conn.cursor()
-    cur.execute("SELECT judul FROM artikel ORDER BY id DESC LIMIT 2000")
-    shared_titles = [r[0] for r in cur.fetchall()]
-    conn.close()
+    shared_links = load_existing_links_set()
+    existing_all = fetch_all_articles_across_shards()
+    shared_titles = [r[1] for r in existing_all[:2000]]
 
     pending_keywords = [
         kw for kw in keywords_list
@@ -717,11 +895,7 @@ def generate_articles_from_keywords():
     total_pages, single_article_urls, category_urls = export_paginated_files()
     generate_sitemap_and_robots(total_baru, total_dup, total_pages, single_article_urls, category_urls)
 
-    conn = sqlite3.connect(DB_PATH, timeout=30)
-    cur = conn.cursor()
-    cur.execute("SELECT id, judul, konten, gambar, tanggal_publish, tanggal_update, link FROM artikel ORDER BY id DESC")
-    all_rows = cur.fetchall()
-    conn.close()
+    all_rows = fetch_all_articles_across_shards()
 
     generate_google_news_sitemap(all_rows, hours=48)
     generate_image_sitemap(all_rows)

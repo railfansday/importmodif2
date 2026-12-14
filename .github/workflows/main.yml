@@ -49,12 +49,17 @@ jobs:
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
 
-          git status
+          # Cegah database.sqlite (>100MB) ikut ter-commit ke GitHub
+          printf "database.sqlite\ndatabase.sqlite-wal\ndatabase.sqlite-shm\n" >> .gitignore
+          sort -u .gitignore -o .gitignore
+          git rm --cached -f database.sqlite database.sqlite-wal database.sqlite-shm 2>/dev/null || true
+
           git add -A
           git status
 
           if ! git diff --staged --quiet; then
             git commit -m "Auto update news, HTML, sitemap, and RSS"
+            git pull --rebase origin main || true
             git push origin main
           else
             echo "Tidak ada file baru atau perubahan untuk di-push."
